@@ -95,6 +95,7 @@ public enum GeminiProviderDescriptor {
                         bundledPlugin: "gemini-web",
                         sourceLabel: "Gemini app",
                         kind: .web,
+                        transport: GeminiChromeBridgeTransport(fallback: ProviderHTTPClient.shared),
                         timeout: context.webTimeout,
                         resolveValues: { _ in .init() },
                         isEnabled: { _ in true })]
