@@ -10,6 +10,37 @@ defineProvider({
     const domain = "gemini.google.com";
     if (ctx.browser.availability(domain) === "off")
       throw ctx.fail.missingCredential("Gemini app cookies are disabled.");
+    // Google flags clients that poll this endpoint on every adaptive refresh (2-5 min) and sends them to /sorry,
+    // so reuse a recent result and stop polling for a while once that happens.
+    type CachedWindow = { usedPercent: number; windowMinutes: number; resetsAt?: string };
+    type CachedUsage = { primary?: CachedWindow; secondary?: CachedWindow; loginMethod?: string };
+    const snapshotKey = "usage-snapshot";
+    const sorryKey = "sorry-source";
+    const freshSeconds = 10 * 60;
+    const sorryBackoffSeconds = 30 * 60;
+    const sorryFailure = (source: string) =>
+      ctx.fail.rateLimited(
+        `Google temporarily blocked automated Gemini usage checks (/sorry) for ${source}. CodexBar retries in about 30 minutes.`,
+      );
+    const blockedSource = ctx.cache.get<string>(sorryKey);
+    if (blockedSource) throw sorryFailure(blockedSource);
+    const cached = ctx.cache.get<CachedUsage>(snapshotKey);
+    if (cached) {
+      const restore = (value?: CachedWindow) =>
+        value
+          ? {
+              usedPercent: value.usedPercent,
+              windowMinutes: value.windowMinutes,
+              resetsAt: value.resetsAt ? ctx.date.iso(value.resetsAt) : undefined,
+            }
+          : undefined;
+      return {
+        primary: restore(cached.primary),
+        secondary: restore(cached.secondary),
+        identity: { loginMethod: cached.loginMethod },
+        dataConfidence: "exact",
+      };
+    }
     // UsagePageQuery from the public UsagePageSurface bundle; this is separate from Gemini CLI quotas.
     const signature = "2/oee4e7iJB+YlSRDtGuxpv36rfWVddgii370z2JvCuVM=";
     const variables = JSON.stringify({
@@ -27,7 +58,6 @@ defineProvider({
         ? (value as Record<string, unknown>)
         : undefined;
     let rejected = false;
-    const sorrySources: string[] = [];
     for await (const session of ctx.browser.sessions(domain)) {
       const response = await ctx.http.get(url, {
         cookieSession: session.id,
@@ -38,8 +68,9 @@ defineProvider({
         const headers = object(response.headers);
         const location = typeof headers?.location === "string" ? headers.location : "";
         if (location.includes("/sorry/")) {
-          if (!sorrySources.includes(session.source)) sorrySources.push(session.source);
-          continue;
+          // The block applies to this client, not one browser session: trying other sessions only extends it.
+          ctx.cache.set(sorryKey, session.source, sorryBackoffSeconds);
+          throw sorryFailure(session.source);
         }
         ctx.browser.rejectCookie(domain, session);
         rejected = true;
@@ -119,20 +150,24 @@ defineProvider({
       if (!primary && !secondary) {
         throw ctx.fail.providerUnavailable("This Google account reports no Gemini app usage windows.");
       }
+      const loginMethod = usage.subscriptionTier === "TIER1" ? "Pro" : undefined;
+      const store = (value?: { usedPercent: number; windowMinutes: number; resetsAt?: Date }) =>
+        value
+          ? {
+              usedPercent: value.usedPercent,
+              windowMinutes: value.windowMinutes,
+              resetsAt: value.resetsAt ? value.resetsAt.toISOString() : undefined,
+            }
+          : undefined;
+      ctx.cache.set(snapshotKey, { primary: store(primary), secondary: store(secondary), loginMethod }, freshSeconds);
       return {
         primary,
         secondary,
-        identity: { loginMethod: usage.subscriptionTier === "TIER1" ? "Pro" : undefined },
+        identity: { loginMethod },
         dataConfidence: "exact",
       };
     }
     if (rejected) throw ctx.fail.authenticationExpired("Sign in again at gemini.google.com/usage.");
-    if (sorrySources.length > 0) {
-      // Name the cookie source that hit /sorry: background refreshes may only reach Safari, not Chrome.
-      throw ctx.fail.rateLimited(
-        `Google redirected Gemini usage to a verification check (/sorry). Open gemini.google.com/usage in ${sorrySources.join(" and ")}, then refresh.`,
-      );
-    }
     throw ctx.fail.missingCredential(
       `Sign in at gemini.google.com/usage. Supported browsers: ${ctx.browser.supportedBrowsers}. Or paste its Cookie header.`,
     );
